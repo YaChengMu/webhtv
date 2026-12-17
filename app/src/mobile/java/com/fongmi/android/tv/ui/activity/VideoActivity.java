@@ -144,6 +144,7 @@ import com.fongmi.android.tv.setting.PlayerSetting;
 import com.fongmi.android.tv.setting.FlagSwitchPlaybackPolicy;
 import com.fongmi.android.tv.ui.dialog.PlayerKernelDialog;
 import com.fongmi.android.tv.ui.dialog.PlaybackSpeedDialog;
+import com.fongmi.android.tv.ui.dialog.PlayerSheetLayout;
 import com.fongmi.android.tv.setting.Setting;
 import com.fongmi.android.tv.theme.PlaybackMenuScrim;
 import com.fongmi.android.tv.setting.SiteHealthStore;
@@ -3285,10 +3286,11 @@ private final Task.Scope mPersonalRecommendationTasks = new Task.Scope(Task.reco
         if (!nativeHeader && available && mMetadataContentHeader == null) {
             ViewGroup flow = (ViewGroup) mBinding.scroll.getChildAt(0);
             mMetadataContentHeader = new com.fongmi.android.tv.ui.custom.TmdbHeaderView(this, flow);
-            mMetadataContentHeader.inflateContentOnly(mBinding.contentLayout);
+            mMetadataContentHeader.inflateContentOnly(mBinding.episode);
             bindMetadataComments(mMetadataContentHeader);
         }
         if (mMetadataContentHeader != null) {
+            if (!nativeHeader && available) mMetadataContentHeader.anchorAfter(mBinding.episode);
             mMetadataContentHeader.setMetadataPersonRouter(person -> mMetadataSession != null && mMetadataSession.showPerson(person));
             mMetadataContentHeader.refreshTheme();
             mMetadataContentHeader.setMetadataContent(mMetadataContent);
@@ -8734,7 +8736,6 @@ private final Task.Scope mPersonalRecommendationTasks = new Task.Scope(Task.reco
             int bottomMargin = audioDrawerBottomMargin();
             ViewGroup.LayoutParams raw = sheet.getLayoutParams();
             raw.width = audioDrawerWidth();
-            raw.height = height;
             if (raw instanceof CoordinatorLayout.LayoutParams params) {
                 params.gravity = (atStart ? Gravity.START : Gravity.END) | Gravity.BOTTOM;
                 params.setMargins(atStart ? ResUtil.dp2px(16) : 0, mStatusBarInset + ResUtil.dp2px(16), atStart ? 0 : ResUtil.dp2px(16), bottomMargin);
@@ -8743,12 +8744,8 @@ private final Task.Scope mPersonalRecommendationTasks = new Task.Scope(Task.reco
             }
             sheet.setLayoutParams(raw);
             BottomSheetBehavior<FrameLayout> behavior = BottomSheetBehavior.from(sheet);
-            behavior.setFitToContents(false);
-            behavior.setExpandedOffset(Math.max(0, ResUtil.getScreenHeight(this) - height - bottomMargin));
-            behavior.setPeekHeight(height);
-            behavior.setState(BottomSheetBehavior.STATE_EXPANDED);
-            behavior.setSkipCollapsed(true);
             behavior.setDraggable(false);
+            PlayerSheetLayout.expandWithinParent(sheet, behavior, height);
         });
         dialog.show();
         applyAudioSheetWindowGlass(dialog);
@@ -10632,6 +10629,7 @@ private final Task.Scope mPersonalRecommendationTasks = new Task.Scope(Task.reco
             item.parent.addView(item.view, Math.min(item.index, item.parent.getChildCount()), item.layoutParams);
         }
         mTmdbControlsMoved = false;
+        if (mMetadataContentHeader != null) mMetadataContentHeader.anchorAfter(mBinding.episode);
         updateTmdbPlaybackScrollContentHeight();
         mBinding.episode.post(this::updateEpisodeViewportHeight);
         updateEpisodeGroupVisibility();

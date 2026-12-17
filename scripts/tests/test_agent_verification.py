@@ -6,6 +6,7 @@ import contextlib
 import io
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -107,6 +108,39 @@ class TestSourceSetDependencies(unittest.TestCase):
         code, _ = self.check('androidTest', 'import androidx.test.core.app.ActivityScenario;',
                              '// androidTestImplementation libs.androidx.test.core', catalog=catalog)
         self.assertEqual(1, code)
+
+
+class TestFlavorTestCoverage(unittest.TestCase):
+    def test_rejects_silent_flavor_return_in_all_test_source_sets(self):
+        for source_set in ('test', 'testLeanback', 'testMobile', 'androidTest'):
+            for condition in ('Util.isLeanback()', '!Util.isLeanback()'):
+                with self.subTest(source_set=source_set, condition=condition):
+                    source = '@org.junit.Test public void renders() { if (' + condition + ') { return; } }'
+                    code, message = TestSourceSetDependencies().check(source_set, source)
+                    self.assertEqual(1, code)
+                    self.assertIn('RegressionTest.java', message)
+                    self.assertIn('renders', message)
+                    self.assertIn('Assume', message)
+                    self.assertNotIn('RuntimeEnvironment.setQualifiers', message)
+
+    def test_accepts_variant_aware_assertions_and_explicit_assumptions(self):
+        for body in ('assertTrue(Util.isLeanback());',
+                     'Assume.assumeTrue(Util.isLeanback()); assertTrue(visible);'):
+            code, _ = TestSourceSetDependencies().check('test', '@Test public void renders() { ' + body + ' }')
+            self.assertEqual(0, code)
+
+    def test_ignores_helpers_comments_and_string_literals(self):
+        source = chr(10).join([
+            'public void helper() { if (Util.isLeanback()) return; }',
+            '@Test public void renders() {',
+            '// if (Util.isLeanback()) return;',
+            '/* if (!Util.isLeanback()) return; */',
+            'String example = "if (Util.isLeanback()) return;";',
+            'assertTrue(visible);',
+            '}',
+        ])
+        code, _ = TestSourceSetDependencies().check('test', source)
+        self.assertEqual(0, code)
 
 
 class TestRenderersFactorySecondaryForwarding(unittest.TestCase):
@@ -435,31 +469,75 @@ class TestWebHomeCompatScanner(unittest.TestCase):
 
 class TestUpstreamCheckpointVerifier(unittest.TestCase):
     SCRIPT = pathlib.Path(__file__).resolve().parents[2] / '.codex/skills/upstream-integration-governor/scripts/verify_upstream_checkpoint.sh'
+    BASE_TOOLS = ('bash', 'git', 'grep', 'dirname', 'sed', 'sort', 'tail', 'tr', 'wc')
+
+    @classmethod
+    def _windows_git_usr_bin(cls) -> pathlib.Path | None:
+        git_exe = shutil.which('git')
+        if not git_exe:
+            return None
+        resolved = pathlib.Path(git_exe).resolve()
+        for candidate in (resolved.parent.parent / 'usr' / 'bin', resolved.parent.parent.parent / 'usr' / 'bin', resolved.parent):
+            if (candidate / 'bash.exe').is_file() and (candidate / 'grep.exe').is_file():
+                return candidate
+        return None
+
+    def _prepare_isolated_bin(self, bin_dir: pathlib.Path) -> str:
+        if os.name == 'nt':
+            usr_bin = self._windows_git_usr_bin()
+            self.assertIsNotNone(usr_bin, 'Missing Git Bash usr/bin required to run checkpoint verifier on Windows')
+            bash_exe = usr_bin / 'bash.exe'
+            for name in self.BASE_TOOLS:
+                executable = shutil.which(name) if name == 'git' else str(usr_bin / f'{name}.exe')
+                self.assertTrue(executable and pathlib.Path(executable).is_file(), f'Missing required command: {name}')
+                target = pathlib.Path(executable).resolve().as_posix()
+                wrapper = bin_dir / name
+                wrapper.write_text(
+                    f'#!/bin/sh\nexec {shlex.quote(target)} "$@"\n',
+                    encoding='utf-8',
+                    newline='\n',
+                )
+            return str(bash_exe)
+        for name in self.BASE_TOOLS:
+            executable = shutil.which(name)
+            self.assertIsNotNone(executable, f'Missing required command: {name}')
+            (bin_dir / name).symlink_to(pathlib.Path(executable).absolute())
+        return 'bash'
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = pathlib.Path(directory.name)
+        # Exercise the CLI without optional tools from the developer's PATH.
+        self.bash = self._prepare_isolated_bin(self.root)
+
+    def verify(self, action):
+        doc = self.root / 'assessment.md'
+        commit = 'a' * 40
+        doc.write_text(f'## Checkpoint 1: test\n- Recovery anchor: {commit}\n- Next action: {action}\n',
+                       encoding='utf-8')
+        return subprocess.run([self.bash, str(self.SCRIPT), '--require-commit', commit, str(doc)],
+                              env={**os.environ, 'PATH': str(self.root), 'LC_ALL': 'C'},
+                              capture_output=True, text=True)
+
+    def test_accepts_valid_checkpoint_with_base_tools(self):
+        (self.root / 'task.md').write_text('# Task\n', encoding='utf-8')
+        res = self.verify('inspect [task](task.md)')
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertNotIn('command not found', res.stderr)
 
     def test_rejects_plans_reference_and_broken_doc_link(self):
-        with tempfile.TemporaryDirectory() as directory:
-            doc = pathlib.Path(directory) / 'assessment.md'
-            doc.write_text(chr(10).join([
-                '# Assessment',
-                '## Checkpoint 1: test',
-                '- Recovery anchor: ' + 'a' * 40,
-                '- Next action: inspect [missing](DOES-NOT-EXIST.md) and plans/parallel.md',
-            ]) + chr(10), encoding='utf-8')
-            res = subprocess.run(['bash', str(self.SCRIPT), str(doc)],
-                                 capture_output=True, text=True, check=False)
-            self.assertEqual(1, res.returncode, res.stdout + res.stderr)
-            self.assertIn('plans/', res.stderr)
-            self.assertIn('DOES-NOT-EXIST.md', res.stderr)
+        res = self.verify('inspect [missing](DOES-NOT-EXIST.md) and plans/parallel.md')
+        self.assertEqual(1, res.returncode, res.stdout + res.stderr)
+        self.assertIn('plans/', res.stderr)
+        self.assertIn('DOES-NOT-EXIST.md', res.stderr)
 
     def test_runs_without_ripgrep_on_path(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             bin_dir = root / 'bin'
             bin_dir.mkdir()
-            for tool in ('bash', 'git', 'grep', 'sed', 'sort', 'tr', 'wc', 'tail', 'dirname'):
-                resolved = shutil.which(tool)
-                if resolved:
-                    os.symlink(resolved, bin_dir / tool)
+            bash_cmd = self._prepare_isolated_bin(bin_dir)
             env = dict(os.environ, PATH=str(bin_dir))
             linked = root / 'linked.md'
             linked.write_text('# Linked\n', encoding='utf-8')
@@ -470,7 +548,7 @@ class TestUpstreamCheckpointVerifier(unittest.TestCase):
                 '- Recovery anchor: ' + 'a' * 40,
                 '- Next action: review [linked](linked.md)',
             ]) + chr(10), encoding='utf-8')
-            res_ok = subprocess.run(['bash', str(self.SCRIPT), '--require-commit', 'a' * 40, str(good)],
+            res_ok = subprocess.run([bash_cmd, str(self.SCRIPT), '--require-commit', 'a' * 40, str(good)],
                                     env=env, capture_output=True, text=True, check=False)
             self.assertEqual(0, res_ok.returncode, res_ok.stdout + res_ok.stderr)
             self.assertNotIn('rg:', res_ok.stderr)
@@ -481,7 +559,7 @@ class TestUpstreamCheckpointVerifier(unittest.TestCase):
                 '- Recovery anchor: ' + 'b' * 40,
                 '- Next action: inspect [missing](DOES-NOT-EXIST.md) and plans/parallel.md ',
             ]) + chr(10), encoding='utf-8')
-            res_bad = subprocess.run(['bash', str(self.SCRIPT), str(bad)],
+            res_bad = subprocess.run([bash_cmd, str(self.SCRIPT), str(bad)],
                                      env=env, capture_output=True, text=True, check=False)
             self.assertEqual(1, res_bad.returncode, res_bad.stdout + res_bad.stderr)
             self.assertNotIn('rg:', res_bad.stderr)
@@ -489,5 +567,238 @@ class TestUpstreamCheckpointVerifier(unittest.TestCase):
             self.assertIn('DOES-NOT-EXIST.md', res_bad.stderr)
             self.assertIn('trailing whitespace', res_bad.stderr)
 
+class TestVerificationScriptPortability(unittest.TestCase):
+    def check(self, rel_path: str, source: str) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            canonical = '.codex/skills/upstream-integration-governor'
+            mirror = 'webhome-devkit/skills/upstream-integration-governor'
+            for path in (canonical, mirror, 'app/src'):
+                (root / path).mkdir(parents=True)
+            (root / '.gitignore').write_text('.cxx/' + chr(10), encoding='utf-8')
+            (root / 'app/build.gradle').write_text('', encoding='utf-8')
+            targets = [rel_path]
+            for original, copy in ((canonical, mirror), (mirror, canonical)):
+                if rel_path.startswith(original + '/'):
+                    targets.append(copy + rel_path[len(original):])
+            for target in targets:
+                path = root / target
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source, encoding='utf-8')
+            output = io.StringIO()
+            with patch.object(invariants, 'ROOT', root):
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                    code = invariants.main()
+            return code, output.getvalue()
+
+    def assert_rejected(self, rel_path: str, source: str, lines: tuple[int, ...]):
+        code, message = self.check(rel_path, source)
+        self.assertEqual(1, code, message)
+        for line in lines:
+            self.assertIn(f'{rel_path}:{line}:', message)
+        self.assertIn('grep -Fq', message)
+        self.assertIn('grep -Eq', message)
+
+    def test_rejects_historical_fel_ripgrep_commands(self):
+        # cbb02fa4c40a2d0b1d04a43d6c5be4265129f98e:scripts/test_mpv_fel_contract.sh:96-98
+        source = chr(10).join([
+            '#!/usr/bin/env bash',
+            r'''rg -q 'mp_android_fel_stage_output\(' "$mpv_source/video/out/hwdec/hwdec_aimagereader.c"''',
+            r'''rg -q 'mp_android_fel_preserve_depth\(' "$mpv_source/video/out/hwdec/hwdec_aimagereader_vk_stable.c"''',
+            r'''rg -q 'finish_output\(p, output, MP_ANDROID_FEL_COPY_WAIT_NS\)' "$mpv_source/video/out/hwdec/hwdec_aimagereader_vk_stable.c"''',
+        ])
+        self.assert_rejected('scripts/test_mpv_fel_contract.sh', source, (2, 3, 4))
+
+    def test_rejects_historical_checkpoint_ripgrep_commands(self):
+        # c288ff594ee122179eb95b6d9499515bb9217f43:verify_upstream_checkpoint.sh:93-112
+        source = chr(10).join([
+            '#!/usr/bin/env bash',
+            "latest_checkpoint=\"$(rg '^## (检查点|Checkpoint) ' \"$assessment\" | tail -n 1 || true)\"",
+            "if rg -q '恢复锚点|Recovery anchor|Rollback anchor' \"$assessment\"; then",
+            '  :',
+            'fi',
+            "if rg -q '下一步|Next action' \"$assessment\"; then",
+            '  :',
+            'fi',
+            "full_commit_count=\"$( { rg -o '[0-9a-fA-F]{40}' \"$assessment\" || true; } | tr 'A-F' 'a-f' | sort -u | wc -l | tr -d ' ')\"",
+        ])
+        self.assert_rejected('.codex/skills/upstream-integration-governor/scripts/verify_upstream_checkpoint.sh',
+                             source, (2, 3, 6, 9))
+
+    def test_rejects_qualified_conditional_and_piped_ripgrep(self):
+        for command in (
+            'if /usr/bin/rg -q marker file; then :; fi',
+            'printf marker | ./rg -q marker',
+            'true && rg -q marker file',
+            'false || /opt/tools/rg -q marker file',
+            '"$TOOLS/rg" -q marker file',
+            'found="$(/usr/bin/rg -q marker file)"',
+            'found=`rg -q marker file`',
+            '"rg" -q marker file',
+            'LC_ALL=C rg -q marker file',
+            '>out rg -q marker file',
+        ):
+            with self.subTest(command=command):
+                self.assert_rejected('scripts/verify_fixture.sh',
+                                     '#!/usr/bin/env bash' + chr(10) + command, (2,))
+        self.assert_rejected('scripts/verify_fixture.sh', chr(10).join([
+            '#!/usr/bin/env bash', 'printf marker | ' + chr(92), 'rg -q marker',
+        ]), (3,))
+
+    def test_scans_all_maintained_verification_paths(self):
+        for rel_path in (
+            'scripts/test.sh', 'scripts/test_fixture.sh',
+            'scripts/verify.sh', 'scripts/verify_fixture.sh',
+            '.codex/scripts/check_governance.sh',
+            '.codex/skills/upstream-integration-governor/scripts/verify_fixture.sh',
+            'webhome-devkit/skills/upstream-integration-governor/scripts/verify_fixture.sh',
+        ):
+            with self.subTest(rel_path=rel_path):
+                self.assert_rejected(rel_path, '#!/usr/bin/env bash' + chr(10) + 'rg -q marker file', (2,))
+
+    def test_ignores_comments_diagnostic_strings_and_portable_grep(self):
+        source = chr(10).join([
+            '# rg -q marker file',
+            "printf '%s\n' 'rg -q marker; if rg -q other; then :; fi'",
+            'echo "Use /usr/bin/rg or ./rg for diagnostics only"',
+            r'echo "\`rg -q marker file\` and \$(rg -q marker file)"',
+            'note="rg -q marker file"',
+            "cat <<'DOC'",
+            'rg -q marker file',
+            'DOC',
+            'printf marker > rg',
+            "printf '%s\n' 'multiline diagnostic",
+            'rg -q marker file',
+            "'",
+            "grep -Fq -- 'rg -q marker' \"$file\" # rg -q ignored",
+            "if grep -Eq 'marker|other' \"$file\"; then :; fi",
+        ])
+        code, message = self.check('scripts/verify_fixture.sh', source)
+        self.assertEqual(0, code, message)
+        code, message = self.check('scripts/build_fixture.sh', 'rg -q marker file')
+        self.assertEqual(0, code, message)
+
+
+class TestFelChecksWithoutRipgrep(unittest.TestCase):
+    SCRIPT = pathlib.Path(__file__).resolve().parents[2] / 'scripts/test_mpv_fel_contract.sh'
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = pathlib.Path(directory.name)
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        for tool in ('bash', 'grep'):
+            resolved = shutil.which(tool)
+            self.assertIsNotNone(resolved, tool)
+            os.symlink(resolved, bin_dir / tool)
+        self.env = dict(os.environ, PATH=str(bin_dir), LC_ALL='C')
+        self.hwdec = self.root / 'video/out/hwdec'
+        self.hwdec.mkdir(parents=True)
+        self.checks = self.SCRIPT.read_text(encoding='utf-8').splitlines()[-3:]
+
+    def invoke(self, missing: str = '') -> subprocess.CompletedProcess[str]:
+        stage = 'mp_android_fel_stage_output(frame);'
+        preserve = 'mp_android_fel_preserve_depth(frame);'
+        finish = 'finish_output(p, output, MP_ANDROID_FEL_COPY_WAIT_NS);'
+        (self.hwdec / 'hwdec_aimagereader.c').write_text(
+            ('' if missing == 'stage' else stage) + chr(10), encoding='utf-8')
+        (self.hwdec / 'hwdec_aimagereader_vk_stable.c').write_text(chr(10).join([
+            '' if missing == 'preserve' else preserve,
+            '' if missing == 'finish' else finish,
+        ]), encoding='utf-8')
+        command = chr(10).join(['set -euo pipefail', 'mpv_source=$1', *self.checks])
+        return subprocess.run(['bash', '-c', command, 'fel-checks', str(self.root)],
+                              env=self.env, capture_output=True, text=True, check=False)
+
+    def test_exact_current_fel_checks_pass_without_ripgrep(self):
+        result = self.invoke()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_exact_current_fel_checks_fail_for_each_missing_marker(self):
+        for missing in ('stage', 'preserve', 'finish'):
+            with self.subTest(missing=missing):
+                result = self.invoke(missing)
+                self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()
+class TestBottomSheetWindowBounds(unittest.TestCase):
+    def check(self, files: dict[str, str]) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for path in ('.codex/skills/upstream-integration-governor',
+                         'webhome-devkit/skills/upstream-integration-governor',
+                         'app/src/main/java', 'app/src/mobile/java', 'app/src/leanback/java'):
+                (root / path).mkdir(parents=True, exist_ok=True)
+            (root / '.gitignore').write_text('.cxx/' + chr(10), encoding='utf-8')
+            (root / 'app/build.gradle').write_text('', encoding='utf-8')
+            for rel_path, source in files.items():
+                path = root / rel_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source, encoding='utf-8')
+            output = io.StringIO()
+            with patch.object(invariants, 'ROOT', root):
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                    code = invariants.main()
+            return code, output.getvalue()
+
+    def test_rejects_all_four_historical_display_height_offsets(self):
+        cases = {
+            "app/src/mobile/java/PlayerSettings.java": chr(10).join([
+                "class PlayerSettings {",
+                "  void layout() { behavior.setExpandedOffset(Math.max(0, ResUtil.getScreenHeight(context) - height)); }",
+                "}",
+            ]),
+            "app/src/leanback/java/PlayerSettings.java": chr(10).join([
+                "class PlayerSettings {",
+                "  void layout() { behavior.setExpandedOffset(Math.max(0, ResUtil.getScreenHeight(context) - height)); }",
+                "}",
+            ]),
+            "app/src/mobile/java/VideoActivity.java": chr(10).join([
+                "class VideoActivity {",
+                "  void drawer() { behavior.setExpandedOffset(Math.max(0, ResUtil.getScreenHeight(this) - height - bottomMargin)); }",
+                "  void lyrics() { behavior.setExpandedOffset(Math.max(0, ResUtil.getScreenHeight(this) - height)); }",
+                "}",
+            ]),
+            "app/src/leanback/java/VideoActivity.java": chr(10).join([
+                "class VideoActivity {",
+                "  void drawer() { behavior.setExpandedOffset(Math.max(0, ResUtil.getScreenHeight(this) - height - bottomMargin)); }",
+                "  void lyrics() { behavior.setExpandedOffset(Math.max(0, ResUtil.getScreenHeight(this) - height)); }",
+                "}",
+            ]),
+        }
+        code, message = self.check(cases)
+        self.assertEqual(1, code, message)
+        expected = (("app/src/mobile/java/PlayerSettings.java", 2),
+                    ("app/src/leanback/java/PlayerSettings.java", 2),
+                    ("app/src/mobile/java/VideoActivity.java", 2),
+                    ("app/src/mobile/java/VideoActivity.java", 3),
+                    ("app/src/leanback/java/VideoActivity.java", 2),
+                    ("app/src/leanback/java/VideoActivity.java", 3))
+        for path, line in expected:
+            with self.subTest(path=path, line=line):
+                self.assertIn(f"{path}:{line}: direct BottomSheetBehavior.setExpandedOffset", message)
+        self.assertIn("PlayerSheetLayout", message)
+
+    def test_allows_shared_zero_offset_owner_and_comments(self):
+        code, message = self.check({
+            "app/src/main/java/com/fongmi/android/tv/ui/dialog/PlayerSheetLayout.java": chr(10).join([
+                "class PlayerSheetLayout {",
+                "  void expand() { behavior.setExpandedOffset(0); }",
+                "}",
+            ]),
+            "app/src/mobile/java/PlayerCallSite.java": chr(10).join([
+                "class PlayerCallSite {",
+                "  // old behavior.setExpandedOffset(displayHeight - height)",
+                "  void show() { PlayerSheetLayout.expandWithinParent(sheet, behavior, height); }",
+                "}",
+            ]),
+            "app/src/leanback/java/PlayerCallSite.java": chr(10).join([
+                "class PlayerCallSite {",
+                "  void show() { PlayerSheetLayout.expandWithinParent(sheet, behavior, height); }",
+                "}",
+            ]),
+        })
+        self.assertEqual(0, code, message)
