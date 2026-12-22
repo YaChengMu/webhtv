@@ -205,6 +205,7 @@ import com.fongmi.android.tv.utils.Sniffer;
 import com.fongmi.android.tv.utils.Task;
 import com.fongmi.android.tv.utils.TmdbDetailCache;
 import com.fongmi.android.tv.utils.TmdbLanguagePolicy;
+import com.fongmi.android.tv.utils.TorrentUrl;
 import com.fongmi.android.tv.utils.Util;
 import com.fongmi.android.tv.utils.VodDetailCache;
 import com.github.catvod.crawler.SpiderDebug;
@@ -433,6 +434,8 @@ private boolean runtimeHasSourceBundle;
     private static final long TV_TOUCH_SEEK_SCALE = 50L;
 
     private CustomKeyDownVod mKeyDown;
+    private PlayerManager mTemporarySpeedManager;
+    private long mTemporarySpeedToken;
     private AudioManager mTvAudioManager;
     private int mTvTouchAxis;
     private boolean mTvTouchMulti;
@@ -3137,6 +3140,7 @@ private boolean runtimeHasSourceBundle;
     private Result mApplyingOffsetPreloadResult;
     private final com.fongmi.android.tv.playback.vod.VodEpisodeQueue mVodEpisodeQueue =
             new com.fongmi.android.tv.playback.vod.VodEpisodeQueue(this::canCommitVodEpisodeQueue,
+                    this::isCurrentVodEpisodeTarget,
                     this::saveVodQueuePredecessor, this::applyVodEpisodeQueue, this::fallbackVodEpisodeQueue);
     private boolean mNextEpisodePreloadForeground;
 
@@ -3193,9 +3197,11 @@ private boolean runtimeHasSourceBundle;
             return;
         }
         mNextEpisodePreload.traceScheduler("tick", owner.isMpv());
-        boolean queueAllowed = mHistory.getOpening() <= 0 && mHistory.getEnding() <= 0 && PlayerSetting.isAutoPlay();
+        long effectiveOpening = effectiveNextEpisodeOpeningMs();
+        long effectiveEnding = effectiveNextEpisodeEndingMs();
+        boolean queueAllowed = effectiveOpening <= 0 && effectiveEnding <= 0 && PlayerSetting.isAutoPlay();
         mNextEpisodePreload.tick(nativePlayer, target, now, queueAllowed, owner.isMpv(),
-                owner.hasRenderedVodFrame(), owner.takeNextEpisodeSeekPending(), mHistory.getEnding());
+                owner.hasRenderedVodFrame(), owner.takeNextEpisodeSeekPending(), effectiveEnding, effectiveOpening);
         var draft = canCommitVodEpisodeQueue(target) ? mNextEpisodePreload.peekPlaylistResult(nativePlayer, target, now) : null;
         mVodEpisodeQueue.offer(owner, canCommitVodEpisodeQueue(target) ? target : null, draft,
                 draft == null ? null : buildMetadata().buildUpon().setSubtitle(getAdjacentEpisode(true).getName()).build());
@@ -3203,7 +3209,33 @@ private boolean runtimeHasSourceBundle;
     }
 
     private boolean canCommitVodEpisodeQueue(NextEpisodePreload.Target target) {
-        return target.equals(nextEpisodePreloadTarget()) && mHistory.getOpening() <= 0 && mHistory.getEnding() <= 0;
+        return target.equals(nextEpisodePreloadTarget()) && effectiveNextEpisodeOpeningMs() <= 0 && effectiveNextEpisodeEndingMs() <= 0;
+    }
+
+    private boolean isCurrentVodEpisodeTarget(NextEpisodePreload.Target target) {
+        return target != null && target.equals(nextEpisodePreloadTarget());
+    }
+
+    private long effectiveNextEpisodeOpeningMs() {
+        if (mHistory == null) return 0L;
+        if (mHistory.getOpening() > 0) return mHistory.getOpening();
+        return peekNextEpisodeIntroSkipOpeningMs();
+    }
+
+    private long effectiveNextEpisodeEndingMs() {
+        long manual = mHistory == null ? 0L : Math.max(0L, mHistory.getEnding());
+        long detected = mIntroSkipPlayback.getPreloadEndingMs(nativePlayerDuration(player()));
+        return Math.max(manual, detected);
+    }
+
+    private long peekNextEpisodeIntroSkipOpeningMs() {
+        Episode current = getEpisode();
+        Episode next = getAdjacentEpisode(true);
+        if (next == null || next == current) return 0L;
+        long nextDuration = player() == null ? 0L : Math.max(0L, player().peekOffsetPreloadDurationMs(next.getUrl()));
+        IntroSkipService.Query query = buildIntroSkipQuery(next, nextDuration);
+        if (nextDuration > 0 && query != null) mIntroSkipPlayback.preload(query);
+        return mIntroSkipPlayback.peekCachedOpeningMs(query);
     }
 
     private long nativePlayerDuration(com.fongmi.android.tv.player.PlayerManager owner) {
@@ -3222,7 +3254,9 @@ private boolean runtimeHasSourceBundle;
         boolean nativeProjection = !com.fongmi.android.tv.api.SiteApi.supportsJarPreload(target.site())
                 && (com.fongmi.android.tv.api.SiteApi.supportsPythonPreload(target.site())
                 || com.fongmi.android.tv.api.SiteApi.supportsTypeFourPreload(target.site()));
-        boolean nativeHandles = nativeProjection && mHistory.getOpening() <= 0 && mHistory.getEnding() <= 0
+        long effectiveOpening = effectiveNextEpisodeOpeningMs();
+        long effectiveEnding = effectiveNextEpisodeEndingMs();
+        boolean nativeHandles = nativeProjection && effectiveOpening <= 0 && effectiveEnding <= 0
                 && com.fongmi.android.tv.setting.PlayerSetting.isAutoPlay() && canCommitVodEpisodeQueue(target);
         if (nativeHandles) {
             owner.cancelOffsetPreloadVod();
@@ -3236,7 +3270,19 @@ private boolean runtimeHasSourceBundle;
         var result = com.fongmi.android.tv.api.SiteApi.prepareOffsetPreloadResult(candidate.prepared());
         if (result == null) return;
         var metadata = buildMetadata().buildUpon().setSubtitle(getAdjacentEpisode(true).getName()).build();
-        long startMs = Math.max(0L, mHistory.getOpening());
+        long startMs = Math.max(0L, effectiveOpening);
+        if (mHistory.getOpening() <= 0) {
+            long preloadedDuration = Math.max(0L, owner.peekOffsetPreloadDurationMs(target.next()));
+            if (preloadedDuration > 0) {
+                Episode nextEp = getAdjacentEpisode(true);
+                IntroSkipService.Query durationQuery = buildIntroSkipQuery(nextEp, preloadedDuration);
+                if (durationQuery != null) {
+                    mIntroSkipPlayback.preload(durationQuery);
+                    long durationOpening = mIntroSkipPlayback.peekCachedOpeningMs(durationQuery);
+                    if (durationOpening > 0) startMs = durationOpening;
+                }
+            }
+        }
         long targetMs = com.fongmi.android.tv.setting.PreloadSetting.NEXT_EPISODE_OFFSET_PRELOAD_MS;
         String targetKey = offsetPreloadKey(target, startMs);
         owner.preloadOffsetVod(targetKey, target.next(), result, candidate.prepared(), metadata,
@@ -3259,13 +3305,22 @@ private boolean runtimeHasSourceBundle;
         if (position > 0) mHistory.setPosition(position);
         long duration = nativePlayerDuration(owner);
         if (duration > 0) mHistory.setDuration(duration);
+        beginSeamlessEpisodeTransition();
         var slot = owner.activateOffsetPreloadedVod(key, startMs, metadata);
-        if (slot == null) return false;
+        if (slot == null) {
+            endSeamlessEpisodeTransition();
+            return false;
+        }
         mFlagAdapter.toggle(next);
         setEpisodeAdapter(flag.getEpisodes());
         prepareVodEpisodeUi(flag, next);
         mBinding.widget.title.setSelected(true);
         updateHistory(next, false);
+        if (startMs > 0) mIntroSkipPlayback.setResumePosition(startMs);
+        long knownNextDuration = slot.durationMs() > 0 ? slot.durationMs() : 0L;
+        IntroSkipService.Query nextPlanQuery = buildIntroSkipQuery(next, knownNextDuration);
+        if (nextPlanQuery != null) mIntroSkipPlayback.request(nextPlanQuery, this::onIntroSkipPlanLoaded);
+        else requestIntroSkipPlan();
         resetNextEpisodePreload();
         mApplyingOffsetPreloadResult = slot.result();
         try {
@@ -3323,6 +3378,8 @@ private boolean runtimeHasSourceBundle;
         prepareVodEpisodeUi(flag, next);
         mBinding.widget.title.setSelected(true);
         updateHistory(next, false);
+        if (cutover.startPositionMs() > 0) mIntroSkipPlayback.setResumePosition(cutover.startPositionMs());
+        requestIntroSkipPlan();
         resetNextEpisodePreload();
         mViewModel.adoptVodPlaylistResult(cutover.draft().result(), cutover.handoff());
         onTracksChanged();
@@ -3463,6 +3520,7 @@ private boolean runtimeHasSourceBundle;
         updateVideoCover();
         App.removeCallbacks(mR4);
         if (!checkHistory(item)) return;
+        VodPlaybackController.restoreTorrentSelection(item.getFlags(), mHistory.getFlag(), getPlayId());
         checkFlag(item);
         checkKeepImg();
         setText(item);
@@ -4251,6 +4309,16 @@ private boolean runtimeHasSourceBundle;
         }
         mAppliedPlayerResult = result;
         VodPlaybackController.applyPlaybackDetails(result, this::updatePlaybackDetails);
+        if (!result.getResolvedEpisodes().isEmpty()) {
+            Episode selected = VodPlaybackController.applyTorrentFiles(getFlag(), result, mHistory.isRevSort());
+            if (selected == null) return;
+            setEpisodeAdapter(getFlag().getEpisodes());
+            mPlaybackEpisodeKey = audioQueueEpisodeKey(selected);
+            mHistory.setEpisodeUrl(selected.getUrl());
+            mHistory.setVodRemarks(getHistoryEpisodeName(selected));
+            PlaybackEventCollector.get().updateHistory(mHistory);
+            mBinding.widget.title.setText(getPlaybackControlTitle(selected));
+        }
         mQualityAdapter.addAll(result);
         mQualityAdapter.setPosition(mQualityAdapter.getPosition());
         setUseParse(result.shouldUseParse());
@@ -4881,7 +4949,8 @@ private boolean runtimeHasSourceBundle;
     private boolean seamless(Flag flag) {
         // 选集定位以历史身份（URL 优先、集号容错）为主，刮削标题（mark）只作兜底：
         // 只有走 find(Episode) 才命中 Flag.find 的 URL 优先分支，否则同集多版本会被集名打分选成第一版本。
-        Episode episode = mHistory == null ? null : flag.find(mHistory.getEpisode(), true);
+        Episode episode = mHistory == null ? null : VodPlaybackController.restoreTorrent(flag, mHistory.getEpisodeUrl());
+        if (episode == null && mHistory != null) episode = flag.find(mHistory.getEpisode(), true);
         if (episode == null && !getMark().isEmpty()) episode = flag.find(getMark(), false);
         setQualityVisible(episode != null && episode.isSelected() && mQualityAdapter.getItemCount() > 1);
         if (episode == null || (isPlaybackFlag(flag) && episode.isSelected())) return false;
@@ -6060,28 +6129,37 @@ private boolean runtimeHasSourceBundle;
             if (autoTriggered && !com.fongmi.android.tv.setting.PlayerSetting.isAutoPlay()) return false;
             Episode offsetNext = getAdjacentEpisode(true);
             if (offsetNext != null) {
-                long offsetStart = Math.max(0L, mHistory.getOpening());
+                long offsetStart = Math.max(0L, effectiveNextEpisodeOpeningMs());
                 if (advanceOffsetPreloadedNext(target, owner, offsetNext, offsetStart)) return true;
+                if (offsetStart > 0 && advanceOffsetPreloadedNext(target, owner, offsetNext, 0L)) return true;
             }
         }
-        if (!canCommitVodEpisodeQueue(target)) return false;
+        boolean mpvOffsetAdvance = owner != null && owner.isMpv() && com.fongmi.android.tv.setting.PreloadSetting.isNextEpisodePreload()
+                && (!autoTriggered || com.fongmi.android.tv.setting.PlayerSetting.isAutoPlay());
+        if (!canCommitVodEpisodeQueue(target) && !mpvOffsetAdvance) return false;
         Episode next = getAdjacentEpisode(true);
         if (next == null) return false;
         var metadata = buildMetadata().buildUpon().setSubtitle(next.getName()).build();
+        long mpvStartMs = owner.isMpv() ? Math.max(0L, effectiveNextEpisodeOpeningMs()) : 0L;
         if (owner.isExo() && mHistory != null) {
             long startMs = NextEpisodePreload.offsetStartMs(mHistory.getOpening(), nativePlayerDuration(owner));
             if (advanceOffsetPreloadedNext(target, owner, next, startMs)) return true;
         }
-        if (mVodEpisodeQueue.advanceExplicit(owner, target, null, metadata)) return true;
+        if (canCommitVodEpisodeQueue(target) && mVodEpisodeQueue.advanceExplicit(owner, target, null, metadata)) return true;
         long now = android.os.SystemClock.elapsedRealtime();
         var draft = mNextEpisodePreload.takePlaylistResult(owner.getPlayer(), target, now);
         if (draft != null) {
-            try { return mVodEpisodeQueue.advanceExplicit(owner, target, draft, metadata); }
-            finally { draft.closeUnused(); }
+            try {
+                if (mVodEpisodeQueue.advanceExplicit(owner, target, draft, metadata, mpvStartMs)) return true;
+                mNextEpisodePreload.restoreUnconsumedPrepared(owner.getPlayer(), target, draft);
+                return false;
+            } finally { draft.closeUnused(); }
         }
         if (!owner.isMpv()) return false;
         var raw = mNextEpisodePreload.takeRawPrepared(owner.getPlayer(), target, now);
-        return mVodEpisodeQueue.projectExplicitMpv(owner, target, raw, metadata, () -> checkNext(true));
+        if (mVodEpisodeQueue.projectExplicitMpv(owner, target, raw, metadata, mpvStartMs, () -> checkNext(true))) return true;
+        mNextEpisodePreload.restoreUnconsumedRaw(owner.getPlayer(), target, raw);
+        return false;
     }
 
     private void checkNext(boolean notify) {
@@ -7287,7 +7365,7 @@ private boolean runtimeHasSourceBundle;
     }
 
     private void updateHistory(Episode item, boolean sampleCurrent) {
-        boolean matchById = mPendingExplicitEpisodeHistoryMatch;
+        boolean matchById = mPendingExplicitEpisodeHistoryMatch || TorrentUrl.match(item.getUrl());
         mPendingExplicitEpisodeHistoryMatch = false;
         // 换线路或源站刷新时同一集的 URL、集名格式可能变化，统一按播放恢复规则识别。
         Episode historyEpisode = withSourceSeasonEpisodeIdentity(item);
@@ -7870,7 +7948,7 @@ private boolean runtimeHasSourceBundle;
         if (state == Player.STATE_READY) renewAutoDanmaku();
         switch (state) {
             case Player.STATE_BUFFERING:
-                showProgress();
+                if (!isSeamlessEpisodeTransition()) showProgress();
                 break;
             case Player.STATE_READY:
                 if (mPlaybackRequestActive && !mPlaybackPlayerStarted) break;
@@ -9482,9 +9560,13 @@ private boolean runtimeHasSourceBundle;
     }
 
     private IntroSkipService.Query buildIntroSkipQuery() {
+        long duration = player() == null ? 0 : Math.max(0, player().getDuration());
+        return buildIntroSkipQuery(getEpisode(), duration);
+    }
+
+    private IntroSkipService.Query buildIntroSkipQuery(Episode episode, long duration) {
         TmdbItem item = getIntroSkipTmdbItem();
         if (item == null || item.getTmdbId() <= 0) return null;
-        Episode episode = getEpisode();
         int season = 0;
         int number = 0;
         if (item.isTv()) {
@@ -9493,8 +9575,7 @@ private boolean runtimeHasSourceBundle;
             number = tmdbEpisode == null ? (episode == null ? 0 : episode.getNumber()) : tmdbEpisode.getNumber();
             if (season < 0 || number <= 0) return null;
         }
-        long duration = player() == null ? 0 : Math.max(0, player().getDuration());
-        return new IntroSkipService.Query(item.getTmdbId(), getIntroSkipImdbId(), item.getMediaType(), season, number, duration);
+        return new IntroSkipService.Query(item.getTmdbId(), getIntroSkipImdbId(), item.getMediaType(), season, number, Math.max(0, duration));
     }
 
     /**
@@ -9511,12 +9592,8 @@ private boolean runtimeHasSourceBundle;
             Episode neighbour = getAdjacentEpisode(offset);
             // getAdjacentEpisode 越界时会夹回当前集，那样预热就是给本集重发一次请求
             if (neighbour == null || neighbour == current) continue;
-            TmdbEpisode tmdbEpisode = neighbour.getTmdbEpisode();
-            if (tmdbEpisode == null) continue;
-            int season = tmdbEpisode.getSeasonNumber();
-            int number = tmdbEpisode.getNumber();
-            if (season < 0 || number <= 0) continue;
-            IntroSkipService.Query query = new IntroSkipService.Query(item.getTmdbId(), imdbId, item.getMediaType(), season, number, 0);
+            IntroSkipService.Query query = buildIntroSkipQuery(neighbour, 0);
+            if (query == null) continue;
             mIntroSkipPlayback.preload(query);
         }
     }
@@ -9783,6 +9860,7 @@ private boolean runtimeHasSourceBundle;
     }
 
     private void onPaused() {
+        onSpeedEnd();
         cancelKeySeek();
         controller().pause();
     }
@@ -9856,6 +9934,7 @@ private boolean runtimeHasSourceBundle;
         if (!hasFocus) {
             cancelTvTouch();
             mKeyDown.releaseSpeed();
+            onSpeedEnd();
         }
         if (!hasFocus || mDialogReturnFocus == null) return;
         View target = mDialogReturnFocus;
@@ -9970,6 +10049,14 @@ private boolean runtimeHasSourceBundle;
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (mKeyDown != null && event.isCanceled()) {
+            mKeyDown.releaseSpeed();
+            onSpeedEnd();
+        }
+        if (mKeyDown.isChangingSpeed() && KeyUtil.isActionUp(event) && KeyUtil.isUpKey(event)) {
+            mKeyDown.releaseSpeed();
+            return true;
+        }
         if (KeyUtil.isActionDown(event) && (!isFullscreen() || isVisible(mBinding.control.getRoot()) || isVisible(mBinding.lutQuick) || (!KeyUtil.isLeftKey(event) && !KeyUtil.isRightKey(event) && !KeyUtil.isBackKey(event)))) cancelKeySeek();
         if (KeyUtil.isActionDown(event) && KeyUtil.isBackKey(event)) {
             boolean preview = isVisible(mBinding.widget.center);
@@ -9981,11 +10068,6 @@ private boolean runtimeHasSourceBundle;
             return true;
         }
         if (KeyUtil.isActionUp(event) && KeyUtil.isBackKey(event) && mBinding.lutQuick.hideIfVisible()) return true;
-        if (mKeyDown.isChangingSpeed() && KeyUtil.isActionUp(event) && KeyUtil.isUpKey(event)) {
-            mKeyDown.releaseSpeed();
-            if (isVisible(mBinding.lutQuick)) return dispatchLutQuickKey(event);
-            return true;
-        }
         if (isVisible(mBinding.lutQuick)) return dispatchLutQuickKey(event);
         if (isFullscreen() && KeyUtil.isMenuKey(event)) {
             cancelKeySeek();
@@ -10178,17 +10260,32 @@ private boolean runtimeHasSourceBundle;
 
     @Override
     public void onSpeedUp() {
-        if (!player().isPlaying()) return;
+        onSpeedEnd();
+        if (!isServiceReady() || !isOwner() || isPlaybackExiting() || isFinishing() || isDestroyed()
+                || player().isReleased() || player().isEmpty() || !player().isPlaying()) return;
+        PlayerManager manager = player();
+        long token = manager.beginTemporarySpeed(PlayerSetting.getSpeed());
+        if (token == 0) return;
+        mTemporarySpeedManager = manager;
+        mTemporarySpeedToken = token;
         mBinding.widget.speed.setVisibility(View.VISIBLE);
         mBinding.widget.speed.startAnimation(ResUtil.getAnim(R.anim.forward));
-        mBinding.control.action.speed.setText(player().setSpeed(PlayerSetting.getSpeed()));
+        mBinding.control.action.speed.setText(manager.getSpeedText());
     }
 
     @Override
     public void onSpeedEnd() {
+        PlayerManager manager = mTemporarySpeedManager;
+        long token = mTemporarySpeedToken;
+        mTemporarySpeedManager = null;
+        mTemporarySpeedToken = 0;
+        if (manager != null) manager.endTemporarySpeed(token);
+        if (mBinding == null) return;
         mBinding.widget.speed.clearAnimation();
         mBinding.widget.speed.setVisibility(View.GONE);
-        mBinding.control.action.speed.setText(player().setSpeed(getPlaybackSpeed()));
+        if (manager != null && service() != null && player() == manager && isOwner()) {
+            mBinding.control.action.speed.setText(manager.getSpeedText());
+        }
     }
 
     @Override
@@ -10423,6 +10520,7 @@ private boolean runtimeHasSourceBundle;
 
     @Override
     protected void onStop() {
+        onSpeedEnd();
         applyMetadataContent(MetadataDetailContent.EMPTY);
         cancelTvTouch();
         mNextEpisodePreloadForeground = false;
@@ -10479,12 +10577,15 @@ private boolean runtimeHasSourceBundle;
     }
     @Override
     protected void onPause() {
+        if (mKeyDown != null) mKeyDown.releaseSpeed();
+        onSpeedEnd();
         if (isFinishing() && !isChangingConfigurations()) persistOriginProgress(true);
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
+        onSpeedEnd();
         closeMetadataSession();
         invalidateShortDramaQueue("destroy");
         cancelPendingEpisodeGridFocus();
