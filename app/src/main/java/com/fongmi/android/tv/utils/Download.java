@@ -10,14 +10,24 @@ import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.RandomAccessFile;
+import java.net.SocketTimeoutException;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
 
 import okhttp3.Request;
 import okhttp3.Response;
 
 public class Download {
+
+    private static final AtomicLong TEMP_SEQ = new AtomicLong();
 
     private final File file;
     private final String url;
@@ -77,7 +87,6 @@ public class Download {
         canceled = true;
         if (future != null) future.cancel(true);
         OkHttp.cancel(tag);
-        Path.clear(file);
         future = null;
         return this;
     }
@@ -97,7 +106,53 @@ public class Download {
         return paused;
     }
 
+    private File tempFile() {
+        File parent = file.getParentFile();
+        String name = file.getName() + ".tmp." + Thread.currentThread().getId() + "." + TEMP_SEQ.incrementAndGet();
+        return parent == null ? new File(name) : new File(parent, name);
+    }
+
+    public static void moveAtomically(File source, File target) throws IOException {
+        moveAtomically(source, target, isWindowsOs());
+    }
+
+    static void moveAtomically(File source, File target, boolean allowReadOnlyTargetFallback) throws IOException {
+        if (source == null || !source.exists()) throw new IOException("Source file missing: " + source);
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
+            throw new IOException("Failed to create parent directory: " + parent);
+        }
+        try {
+            moveOnce(source, target);
+        } catch (AccessDeniedException e) {
+            if (!allowReadOnlyTargetFallback) throw e;
+            // Windows NTFS refuses replacing a read-only target; Android/Linux POSIX rename(2)
+            // replaces the directory entry without ever mutating an open read-only DEX inode.
+            if (target.exists()) target.setWritable(true);
+            moveOnce(source, target);
+        }
+    }
+
+    static boolean isWindowsOs() {
+        return isWindowsOs(System.getProperty("os.name"));
+    }
+
+    static boolean isWindowsOs(String osName) {
+        return osName != null && osName.trim().toLowerCase(Locale.ROOT).startsWith("win");
+    }
+
+    private static void moveOnce(File source, File target) throws IOException {
+        try {
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
     private void doInBackground() {
+        // 续传模式直接写入目标文件，暂停时保留已下载的进度供下次续传；
+        // 普通下载写入临时文件，成功后再原子替换，避免失败/取消破坏已有文件。
+        File temp = resume ? file : tempFile();
         long start = resume && file.exists() ? file.length() : 0;
         SpiderDebug.log("download", "doInBackground url=%s fileLen=%s resume=%s", url, start, resume);
         try (Response res = newCall(start).execute()) {
@@ -106,20 +161,26 @@ public class Download {
             boolean append = start > 0 && res.code() == 206;
             long length = getLength(res);
             if (append && length > 0) length += start;
-            SpiderDebug.log("download", "response code=%s append=%s length=%s offset=%s", res.code(), append, length, append ? start : 0);
-            boolean completed = download(res.body().byteStream(), length, append ? start : 0);
+            long offset = append ? start : 0;
+            SpiderDebug.log("download", "response code=%s append=%s length=%s offset=%s", res.code(), append, length, offset);
+            boolean completed = download(res.body().byteStream(), length, offset, temp);
             if (paused) return;
-            if (!completed || canceled) {
-                Path.clear(file);
+            if (!completed || canceled || Thread.currentThread().isInterrupted()) {
+                Path.clear(temp);
+                if (callback == null) throw new InterruptedIOException("Download canceled");
                 return;
             }
+            if (temp != file) moveAtomically(temp, file);
             if (callback != null) App.post(() -> {
                 if (!canceled) callback.success(file);
             });
         } catch (Exception e) {
             if (paused) return;
-            Path.clear(file);
-            if (canceled || isCanceled(e)) return;
+            Path.clear(temp);
+            if (canceled || isCanceled(e)) {
+                if (callback == null) throw new RuntimeException("Download canceled", e instanceof InterruptedIOException ? e : new InterruptedIOException("Download canceled"));
+                return;
+            }
             if (callback != null) App.post(() -> callback.error(e.getMessage()));
             else throw new RuntimeException(e.getMessage(), e);
         }
@@ -132,16 +193,16 @@ public class Download {
         return OkHttp.client().newCall(builder.build());
     }
 
-    private boolean download(InputStream is, long length, long offset) throws IOException {
+    private boolean download(InputStream is, long length, long offset, File target) throws IOException {
         // 續傳（offset>0 且檔案已存在）時絕對不能清空已下載內容：Path.create 會刪除已存在的檔案，
         // 導致 seek(offset) 寫入後檔案前 offset 位元組變成 0 空洞 → 檔案損壞無法播放。
         // 因此續傳直接以 "rw" 模式開啟（不截斷）；僅首次（offset==0）或檔案不存在時清空重建。
-        if (offset == 0 || !file.exists()) {
-            Path.clear(file);
-            Path.create(file);
+        if (offset == 0 || !target.exists()) {
+            Path.clear(target);
+            Path.create(target);
         }
-        SpiderDebug.log("download", "download() file=%s offset=%s fileLenBefore=%s", file.getName(), offset, file.length());
-        try (BufferedInputStream input = new BufferedInputStream(is); RandomAccessFile os = new RandomAccessFile(file, "rw")) {
+        SpiderDebug.log("download", "download() file=%s offset=%s fileLenBefore=%s", target.getName(), offset, target.length());
+        try (BufferedInputStream input = new BufferedInputStream(is); RandomAccessFile os = new RandomAccessFile(target, "rw")) {
             if (offset > 0) os.seek(offset);
             else os.setLength(0);
             byte[] buffer = new byte[16384];
@@ -179,6 +240,9 @@ public class Download {
     }
 
     private boolean isCanceled(Exception e) {
+        if (Thread.currentThread().isInterrupted()) return true;
+        if (e instanceof SocketTimeoutException || e.getCause() instanceof SocketTimeoutException) return false;
+        if (e instanceof InterruptedIOException || e.getCause() instanceof InterruptedIOException) return true;
         String message = e.getMessage();
         return "Canceled".equals(message) || "Socket closed".equals(message);
     }
